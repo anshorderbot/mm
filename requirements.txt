@@ -5,3 +5,4 @@ pyjwt
 python-multipart
 bcrypt
 itsdangerous
+openpyxl
