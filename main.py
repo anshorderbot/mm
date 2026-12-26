@@ -23,7 +23,7 @@ from html import escape as html_escape
 # --- Configuration ---
 SECRET_KEY = os.getenv("SECRET_KEY", "your-super-secret-key-change-this")
 ALGORITHM = "HS256"
-PUBLIC_URL = os.getenv("PUBLIC_URL", "https://mm-production-d4739aa7.up.railway.app").rstrip("/")
+PUBLIC_URL = os.getenv("PUBLIC_URL", "https://ghostmailer.up.railway.app").rstrip("/")
 
 # Session considered "active" if last ping within this window.
 # Client pings every 20s -> 90s = 2 missed pings allowed before stale.
