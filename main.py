@@ -1,8 +1,8 @@
 from fastapi import FastAPI, HTTPException, Depends, Request, Form, status, UploadFile, File
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field as PydanticField
 from sqlmodel import Field, Session, SQLModel, create_engine, select
-from sqlalchemy import func
+from sqlalchemy import func, delete as sa_delete, update as sa_update
 from datetime import datetime, timedelta, timezone
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 import jwt
@@ -99,12 +99,14 @@ def migrate_db():
             lead_additions = {
                 "sent": "BOOLEAN DEFAULT 0",
                 "sent_at": "DATETIME",
+                "batch_id": "INTEGER",
             }
             for col, typ in lead_additions.items():
                 if col not in lead_cols:
                     conn.exec_driver_sql(f"ALTER TABLE lead ADD COLUMN {col} {typ}")
             # Legacy rows get NULL from ALTER TABLE; treat them as unsent.
             conn.exec_driver_sql("UPDATE lead SET sent = 0 WHERE sent IS NULL")
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_lead_batch_id ON lead (batch_id)")
         conn.exec_driver_sql("UPDATE user SET total_sent = 0 WHERE total_sent IS NULL")
         conn.exec_driver_sql("UPDATE user SET refresh_pending = 0 WHERE refresh_pending IS NULL")
 
@@ -208,12 +210,24 @@ class Setting(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+class UploadBatch(SQLModel, table=True):
+    """One uploaded data file (batch). Leads keep batch_id so admin can
+    export / delete a specific uploaded file or its leftover data."""
+    id: int | None = Field(default=None, primary_key=True)
+    filename: str = Field(default="")
+    uploaded_at: datetime = Field(default_factory=utcnow)
+    total_rows: int = Field(default=0)
+    skipped_duplicates: int = Field(default=0)
+    skipped_invalid: int = Field(default=0)
+
+
 class Lead(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     email: str = Field(index=True)
     name: str = Field(default="")
     company: str = Field(default="")
     owner: str | None = Field(default=None, index=True, nullable=True)
+    batch_id: int | None = Field(default=None, index=True, nullable=True)
     uploaded_at: datetime = Field(default_factory=utcnow)
     sent: bool = Field(default=False)
     sent_at: datetime | None = Field(default=None, nullable=True)
@@ -336,6 +350,71 @@ def _is_managed_user(session: Session, user: User) -> bool:
         return True
     lead = session.exec(select(Lead.id).where(Lead.owner == user.username).limit(1)).first()
     return lead is not None
+
+
+# --- Batch / data export helpers ---
+EXPORT_COLUMNS = (Lead.email, Lead.name, Lead.company, Lead.batch_id, Lead.owner,
+                  Lead.sent, Lead.sent_at, Lead.uploaded_at)
+
+
+def _clean_filename(name: str) -> str:
+    base = str(name or "upload").replace("\\", "/").split("/")[-1].strip()
+    return (base or "upload")[:180]
+
+
+def _batch_condition(batch_id: int):
+    """batch_id=0 (or any falsy value) = legacy leads uploaded before file tracking."""
+    bid = int(batch_id or 0)
+    return Lead.batch_id.is_(None) if bid == 0 else Lead.batch_id == bid
+
+
+def _fmt_dt(value) -> str:
+    dt = _as_utc(value)
+    return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else ""
+
+
+def _batch_name_map(session: Session) -> dict:
+    return {b.id: (b.filename or f"Upload #{b.id}") for b in session.exec(select(UploadBatch)).all()}
+
+
+def _export_response(rows, batch_names: dict, filename: str, extra_headers: dict | None = None):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["email", "name", "company", "source_file", "owner", "status", "sent_at", "uploaded_at"])
+    for email, name, company, batch_id, owner, sent, sent_at, uploaded_at in rows:
+        source = batch_names.get(batch_id)
+        if source is None:
+            source = "Earlier uploads" if batch_id is None else f"Batch #{batch_id}"
+        writer.writerow([
+            email or "", name or "", company or "", source, owner or "",
+            "sent" if sent else "unsent", _fmt_dt(sent_at), _fmt_dt(uploaded_at),
+        ])
+    data = "\ufeff" + buf.getvalue()
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(filename or "")).strip("_") or "export.csv"
+    if not safe.lower().endswith(".csv"):
+        safe += ".csv"
+    headers = {
+        "Content-Disposition": f'attachment; filename="{safe}"',
+        "Cache-Control": "no-store",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    return Response(content=data.encode("utf-8"), media_type="text/csv; charset=utf-8", headers=headers)
+
+
+def _notify_refresh(session: Session, usernames) -> None:
+    names = {str(n).strip() for n in (usernames or []) if str(n or "").strip()}
+    if not names:
+        return
+    session.execute(sa_update(User).where(User.username.in_(list(names))).values(refresh_pending=True))
+
+
+def _prune_empty_batches(session: Session) -> None:
+    used = {bid for bid in session.exec(select(Lead.batch_id).where(Lead.batch_id.is_not(None)).distinct()).all()
+            if bid is not None}
+    for batch in session.exec(select(UploadBatch)).all():
+        if batch.id not in used:
+            session.delete(batch)
 
 
 # --- Report scheduler state (one user at a time) ---
@@ -692,6 +771,15 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     .setting-list td { padding: 8px; }
     .hint { color: #8b93a7; font-size: 12px; margin: 4px 0 10px 0; }
     .pill { padding: 2px 8px; border-radius: 12px; background: #1a1d27; border: 1px solid #343a4a; font-size: 11px; color: #8b93a7; }
+    .btn:disabled { opacity: .35; cursor: not-allowed; }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .toolbar select { width: auto; margin: 0; min-width: 190px; }
+    .assign-row { display: flex; gap: 6px; align-items: center; margin-bottom: 7px; }
+    .assign-row select { flex: 1; margin: 0; min-width: 140px; }
+    .assign-row input[type="number"] { width: 88px; margin: 0; }
+    .assign-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+    .batch-file { max-width: 280px; overflow-wrap: anywhere; font-weight: bold; }
+    .batch-table td { vertical-align: middle; }
 </style>
 </head>
 <body>
@@ -758,21 +846,49 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
                 </form>
             </div>
             <div>
-                <h3>Assign Data to User</h3>
-                <div class="hint">Data is downloaded to the user's hidden local store only when they login/refresh.</div>
-                <form id="assignDataForm" class="inline-form">
-                    <select id="assign_user" required>@@USER_OPTIONS@@</select>
-                    <input type="number" id="assign_count" min="1" placeholder="Qty" required>
-                    <button type="submit" class="btn btn-primary">Assign</button>
+                <h3>Assign Data to Users (file-wise)</h3>
+                <div class="hint">Choose the source file, then add one row per user and quantity. Example: File A → user1 100, user2 50, user3 25. Data reaches the user's hidden local store on login/refresh. Nothing is assigned if the file doesn't have enough unassigned leads.</div>
+                <form id="assignDataForm">
+                    <span class="field-label">Source File / Batch</span>
+                    <select id="assign_batch" required>@@BATCH_OPTIONS@@</select>
+                    <span class="field-label">Recipients (User + Qty)</span>
+                    <div id="assignRows"></div>
+                    <div class="assign-actions">
+                        <button type="button" class="btn btn-outline btn-sm" onclick="addAssignRow()">＋ Add User Row</button>
+                        <button type="submit" class="btn btn-primary">Assign</button>
+                    </div>
                 </form>
             </div>
+        </div>
+
+        <h3 style="margin-top:18px;">Uploaded Files / Batches</h3>
+        <div class="hint">Galat file upload ho gayi ho to yahan se poora file delete karo. Bhejne ke baad bacha hua (unsent) data bhi export ya delete kar sakte ho. "Delete File" us file ke saare leads (sent + assigned) hata deta hai.</div>
+        <div class="table-wrap">
+            <table class="batch-table">
+                <thead>
+                    <tr>
+                        <th>File</th><th>Uploaded</th><th>Total</th><th>Pool (Unassigned)</th>
+                        <th>Assigned Left</th><th>Sent</th><th>Leftover (Unsent)</th><th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>@@BATCH_ROWS@@</tbody>
+            </table>
         </div>
     </div>
 
     <div class="section-title">
         <h2 style="margin:0;">User List</h2>
-        <button type="button" class="btn btn-delete" onclick="deleteSelected()">Delete Selected</button>
+        <div class="toolbar">
+            <select id="userDataScope" title="Export / delete ke liye data scope">
+                <option value="left">Remaining (unsent) data only</option>
+                <option value="all">All data (sent + unsent)</option>
+            </select>
+            <button type="button" class="btn btn-sm btn-outline" onclick="exportSelected()">⬇ Export Selected Data</button>
+            <button type="button" class="btn btn-sm btn-danger-outline" onclick="deleteSelectedData()">🗑 Delete Selected Data</button>
+            <button type="button" class="btn btn-sm btn-delete" onclick="deleteSelected()">Delete Selected Users</button>
+        </div>
     </div>
+    <div class="hint">Checkboxes se 3-4 (ya jitne bhi) users select karo → unka data ek hi CSV file me export ya ek saath delete kar sakte ho. Selected scope upar dropdown se choose hota hai.</div>
     <div class="table-wrap">
         <table>
             <thead>
@@ -877,6 +993,8 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
 <script>
 const SETTINGS = @@SETTINGS_JSON@@;
+const BATCHES = @@BATCHES_JSON@@;
+const USERS = @@USER_LIST_JSON@@;
 let generatedText = "";
 
 function showMsg(text, isError) {
@@ -926,15 +1044,82 @@ document.getElementById('createBatchForm').addEventListener('submit', async func
     finally { btn.innerText = 'Generate Batch'; btn.disabled = false; }
 });
 
+function selectedUsers() {
+    return Array.from(document.querySelectorAll('.user-checkbox:checked')).map(cb => cb.value);
+}
+
 async function deleteSelected() {
-    const checkboxes = document.querySelectorAll('.user-checkbox:checked');
-    if (checkboxes.length === 0) return showMsg('Select users to delete.', true);
-    if (!confirm('Delete ' + checkboxes.length + ' users? Their assigned data returns to the pool.')) return;
-    const usernames = Array.from(checkboxes).map(cb => cb.value);
+    const usernames = selectedUsers();
+    if (usernames.length === 0) return showMsg('Select users to delete.', true);
+    if (!confirm('Delete ' + usernames.length + ' user account(s)? Their assigned data returns to the pool.')) return;
     try {
         const result = await apiJson('/admin/bulk_delete', { usernames: usernames });
         showMsg(result.message, false); reloadSoon(700);
     } catch (err) { showMsg(err.message || 'Network error!', true); }
+}
+
+async function downloadFromUrl(url, fallbackName) {
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) {
+        let data = {};
+        try { data = await res.json(); } catch (e) {}
+        throw new Error(data.detail || ('Download failed (' + res.status + ')'));
+    }
+    const blob = await res.blob();
+    let name = fallbackName || 'export.csv';
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename="?([^";]+)"?/i);
+    if (m) name = m[1];
+    const link = document.createElement('a');
+    const objectUrl = URL.createObjectURL(blob);
+    link.href = objectUrl; link.download = name;
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 5000);
+    return { name: name, count: res.headers.get('X-Export-Count') };
+}
+
+async function exportBatch(id, scope) {
+    try {
+        const info = await downloadFromUrl('/admin/export/batch/' + id + '?scope=' + encodeURIComponent(scope), 'batch_' + id + '_' + scope + '.csv');
+        showMsg('Exported ' + info.name + (info.count !== null ? ' (' + info.count + ' leads)' : ''), false);
+    } catch (err) { showMsg(err.message || 'Export failed', true); }
+}
+
+async function deleteBatch(id, scope) {
+    const b = BATCHES.find(x => x.id === id) || { filename: 'this file', total: 0, left: 0 };
+    const count = scope === 'left' ? b.left : b.total;
+    if (!count) return showMsg('Nothing to delete in this file for the selected option.', true);
+    const text = scope === 'left'
+        ? 'Delete ' + count + ' leftover (unsent) lead(s) from "' + b.filename + '"? Assigned users will lose this leftover data. This cannot be undone.'
+        : 'Delete ENTIRE file "' + b.filename + '" (' + b.total + ' leads, including sent + assigned)? Assigned users will also lose this data. This cannot be undone.';
+    if (!confirm(text)) return;
+    try {
+        const result = await apiJson('/admin/batches/delete/' + id, { scope: scope });
+        showMsg(result.message, false); reloadSoon(900);
+    } catch (err) { showMsg(err.message || 'Delete failed', true); }
+}
+
+async function exportSelected() {
+    const names = selectedUsers();
+    if (names.length === 0) return showMsg('Select users first (checkboxes in User List).', true);
+    const scope = val('userDataScope');
+    const qs = names.map(n => 'usernames=' + encodeURIComponent(n)).join('&');
+    try {
+        const info = await downloadFromUrl('/admin/export/users?' + qs + '&scope=' + encodeURIComponent(scope), 'selected_users_' + scope + '.csv');
+        showMsg('Exported ' + names.length + ' user(s) data' + (info.count !== null ? ' (' + info.count + ' leads)' : '') + ' → ' + info.name, false);
+    } catch (err) { showMsg(err.message || 'Export failed', true); }
+}
+
+async function deleteSelectedData() {
+    const names = selectedUsers();
+    if (names.length === 0) return showMsg('Select users first (checkboxes in User List).', true);
+    const scope = val('userDataScope');
+    const scopeText = scope === 'left' ? 'remaining (unsent)' : 'ALL (sent + unsent)';
+    if (!confirm('Delete ' + scopeText + ' data of ' + names.length + ' selected user(s)?\nLeads will be removed permanently (NOT returned to pool).')) return;
+    try {
+        const result = await apiJson('/admin/users/delete_data', { usernames: names, scope: scope });
+        showMsg(result.message, false); reloadSoon(900);
+    } catch (err) { showMsg(err.message || 'Delete failed', true); }
 }
 
 async function forceLogout(btn) {
@@ -981,17 +1166,48 @@ document.getElementById('uploadForm').addEventListener('submit', async function(
     finally { btn.innerText = '⬆ Upload'; btn.disabled = false; }
 });
 
+function addAssignRow() {
+    const wrap = document.getElementById('assignRows');
+    const row = document.createElement('div');
+    row.className = 'assign-row';
+    const sel = document.createElement('select');
+    sel.className = 'assign-user';
+    if (!USERS.length) {
+        const o = document.createElement('option'); o.value = ''; o.textContent = 'No users'; sel.appendChild(o);
+    }
+    USERS.forEach(function(uname) {
+        const o = document.createElement('option'); o.value = uname; o.textContent = uname; sel.appendChild(o);
+    });
+    const qty = document.createElement('input');
+    qty.type = 'number'; qty.min = '1'; qty.placeholder = 'Qty'; qty.className = 'assign-qty'; qty.required = true;
+    const rm = document.createElement('button');
+    rm.type = 'button'; rm.className = 'btn btn-sm btn-danger-outline'; rm.textContent = '✕'; rm.title = 'Remove row';
+    rm.addEventListener('click', function() { row.remove(); });
+    row.appendChild(sel); row.appendChild(qty); row.appendChild(rm);
+    wrap.appendChild(row);
+}
+
 document.getElementById('assignDataForm').addEventListener('submit', async function(e) {
     e.preventDefault();
-    const username = document.getElementById('assign_user').value;
-    const count = parseInt(document.getElementById('assign_count').value);
-    if (!username) return showMsg('Select a user first.', true);
-    if (!count || count < 1) return showMsg('Enter a valid quantity.', true);
+    const batchId = document.getElementById('assign_batch').value;
+    const rows = Array.from(document.querySelectorAll('#assignRows .assign-row'));
+    if (rows.length === 0) return showMsg('Add at least one user row (＋ Add User Row).', true);
+    const items = [];
+    for (const row of rows) {
+        const username = row.querySelector('.assign-user').value;
+        const count = parseInt(row.querySelector('.assign-qty').value);
+        if (!username) return showMsg('Select a user in every row.', true);
+        if (!count || count < 1) return showMsg('Enter a valid quantity (1+) in every row.', true);
+        items.push({ username: username, count: count });
+    }
+    const btn = e.target.querySelector('button[type="submit"]'); btn.innerText = 'Assigning...'; btn.disabled = true;
     try {
-        const result = await apiJson('/admin/assign_data', { username: username, count: count });
-        showMsg(result.message, false); reloadSoon(900);
+        const result = await apiJson('/admin/assign_data', { batch_id: batchId, items: items });
+        showMsg(result.message, false); reloadSoon(1400);
     } catch (err) { showMsg(err.message || 'Assign failed', true); }
+    finally { btn.innerText = 'Assign'; btn.disabled = false; }
 });
+addAssignRow();
 
 function val(id) { return document.getElementById(id).value; }
 function checked(id) { return document.getElementById(id).checked; }
@@ -1227,8 +1443,92 @@ def admin_dashboard(request: Request, session: Session = Depends(get_session)):
     if not setting_rows:
         setting_rows = '<tr><td colspan="5" style="text-align:center; color:#8b93a7;">No settings yet.</td></tr>'
 
-    settings_json = json.dumps(settings_js, ensure_ascii=False).replace("</", "<\\/")
-    user_options = "".join(f'<option value="{html_escape(u.username, quote=True)}">{html_escape(u.username)}</option>' for u in users)
+    def _js_json(obj):
+        # Safe inside <script>: escape HTML-significant chars (< > &) as JSON unicode escapes.
+        return (json.dumps(obj, ensure_ascii=False)
+                .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+    settings_json = _js_json(settings_js)
+
+    # ---- Uploaded files / batches (with per-batch counts) ----
+    batch_objs = session.exec(select(UploadBatch).order_by(UploadBatch.id.desc())).all()
+
+    def _group_counts(stmt):
+        return {bid: int(cnt) for bid, cnt in session.exec(stmt).all()}
+
+    b_total = _group_counts(select(Lead.batch_id, func.count()).group_by(Lead.batch_id))
+    b_pool = _group_counts(select(Lead.batch_id, func.count()).where(Lead.owner.is_(None)).group_by(Lead.batch_id))
+    b_aleft = _group_counts(select(Lead.batch_id, func.count()).where(Lead.owner.is_not(None), Lead.sent.is_(False)).group_by(Lead.batch_id))
+    b_sent = _group_counts(select(Lead.batch_id, func.count()).where(Lead.sent.is_(True)).group_by(Lead.batch_id))
+
+    def _batch_entry(bid, filename, uploaded_at):
+        total_n = b_total.get(bid, 0)
+        sent_n = b_sent.get(bid, 0)
+        return {
+            "id": int(bid or 0),
+            "filename": filename or "upload",
+            "uploaded_at": _as_utc(uploaded_at),
+            "total": total_n,
+            "pool": b_pool.get(bid, 0),
+            "assigned_left": b_aleft.get(bid, 0),
+            "sent": sent_n,
+            "left": max(0, total_n - sent_n),
+        }
+
+    batch_entries = []
+    seen_batch_ids = set()
+    for b in batch_objs:
+        seen_batch_ids.add(b.id)
+        batch_entries.append(_batch_entry(b.id, b.filename, b.uploaded_at))
+    for bid in sorted(k for k in b_total if k is not None and k not in seen_batch_ids):
+        batch_entries.append(_batch_entry(bid, f"Batch #{bid}", None))
+    if None in b_total:
+        batch_entries.append(_batch_entry(None, "Earlier uploads (no file)", None))
+
+    batch_rows = ""
+    batch_options = []
+    for b in batch_entries:
+        left = b["left"]
+        dis = "" if left > 0 else " disabled"
+        no_total = "" if b["total"] > 0 else " disabled"
+        bname = html_escape(b["filename"])
+        uploaded = b["uploaded_at"].strftime("%Y-%m-%d %H:%M") if b["uploaded_at"] else "—"
+        tag = "legacy" if b["id"] == 0 else str(b["id"])
+        color = "#2dd4bf" if left else "#8b93a7"
+        batch_rows += f"""
+        <tr>
+            <td class="batch-file">{bname}<div class="muted">batch: {html_escape(tag)}</div></td>
+            <td>{uploaded}</td>
+            <td>{b['total']}</td>
+            <td>{b['pool']}</td>
+            <td>{b['assigned_left']}</td>
+            <td>{b['sent']}</td>
+            <td><b style="color:{color};">{left}</b></td>
+            <td class="actions">
+                <button class="btn btn-sm btn-outline" onclick="exportBatch({b['id']}, 'all')"{no_total}>⬇ Export All</button>
+                <button class="btn btn-sm btn-outline" onclick="exportBatch({b['id']}, 'left')"{dis}>⬇ Export Left</button>
+                <button class="btn btn-sm btn-danger-outline" onclick="deleteBatch({b['id']}, 'left')"{dis}>🗑 Delete Left</button>
+                <button class="btn btn-sm btn-delete" onclick="deleteBatch({b['id']}, 'all')"{no_total}>🗑 Delete File</button>
+            </td>
+        </tr>"""
+        if b["pool"] > 0:
+            batch_options.append((tag, f"{b['filename']} — {b['pool']} unassigned / {b['total']} total"))
+    if not batch_rows:
+        batch_rows = '<tr><td colspan="8" style="text-align:center; color:#8b93a7;">No data uploaded yet.</td></tr>'
+
+    if batch_options:
+        opt_parts = ['<option value="any">Any file — pool oldest first</option>']
+        for i, (tag, label) in enumerate(batch_options):
+            sel = " selected" if i == 0 else ""
+            opt_parts.append(f'<option value="{tag}"{sel}>{html_escape(label)}</option>')
+        batch_options_html = "".join(opt_parts)
+    else:
+        batch_options_html = '<option value="any">No unassigned data in pool</option>'
+
+    batches_js = [{k: b[k] for k in ("id", "filename", "total", "pool", "assigned_left", "sent", "left")}
+                  for b in batch_entries]
+    batches_json = _js_json(batches_js)
+    users_json = _js_json([u.username for u in users])
 
     page = DASHBOARD_TEMPLATE
     replacements = {
@@ -1243,7 +1543,10 @@ def admin_dashboard(request: Request, session: Session = Depends(get_session)):
         "@@USER_ROWS@@": rows_html,
         "@@SETTING_ROWS@@": setting_rows,
         "@@SETTINGS_JSON@@": settings_json,
-        "@@USER_OPTIONS@@": user_options or '<option value="">No users</option>',
+        "@@BATCH_OPTIONS@@": batch_options_html,
+        "@@BATCH_ROWS@@": batch_rows,
+        "@@BATCHES_JSON@@": batches_json,
+        "@@USER_LIST_JSON@@": users_json,
     }
     for key, value in replacements.items():
         page = page.replace(key, value)
@@ -1366,7 +1669,8 @@ async def admin_upload_data(request: Request, file: UploadFile = File(...), sess
         raise HTTPException(status_code=400, detail=str(e))
 
     existing = {str(e).lower() for e in session.exec(select(Lead.email)).all()}
-    added = skipped_dup = skipped_invalid = 0
+    new_leads = []
+    skipped_dup = skipped_invalid = 0
     now = utcnow()
     for row in rows:
         email = one_line(row.get("email", ""))
@@ -1378,49 +1682,272 @@ async def admin_upload_data(request: Request, file: UploadFile = File(...), sess
             skipped_dup += 1
             continue
         existing.add(low)
-        session.add(Lead(email=email, name=one_line(row.get("name", "")),
-                         company=one_line(row.get("company", "")), uploaded_at=now))
-        added += 1
+        new_leads.append(Lead(email=email, name=one_line(row.get("name", "")),
+                              company=one_line(row.get("company", "")), uploaded_at=now))
+    added = len(new_leads)
+    clean_name = _clean_filename(file.filename or "upload")
+    batch_id = None
+    if added:
+        batch = UploadBatch(filename=clean_name, uploaded_at=now, total_rows=len(rows),
+                            skipped_duplicates=skipped_dup, skipped_invalid=skipped_invalid)
+        session.add(batch)
+        session.flush()
+        batch_id = batch.id
+        for lead in new_leads:
+            lead.batch_id = batch_id
+            session.add(lead)
     session.commit()
     remaining = int(session.exec(select(func.count()).select_from(Lead).where(Lead.owner.is_(None))).one() or 0)
     return {
-        "message": f"Uploaded {added} leads (duplicates: {skipped_dup}, invalid: {skipped_invalid}). Pool remaining: {remaining}",
+        "message": f"Uploaded {added} leads from '{clean_name}' (duplicates: {skipped_dup}, invalid: {skipped_invalid}). Pool remaining: {remaining}",
         "added": added, "duplicates": skipped_dup, "invalid": skipped_invalid, "remaining": remaining,
+        "batch_id": batch_id,
     }
 
 
 @app.post("/admin/assign_data")
 async def admin_assign_data(request: Request, session: Session = Depends(get_session)):
+    """Assign leads from a chosen uploaded file to one or many users.
+
+    New payload: {"batch_id": "<id>|legacy|any", "items": [{"username": "...", "count": 10}, ...]}
+    Old payload {"username": "...", "count": 10} still works (batch any).
+    """
     if not verify_admin_cookie(request):
         raise HTTPException(status_code=403)
     try:
         data = await request.json()
-        username = str(data.get("username") or "").strip()
-        count = int(data.get("count") or 0)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid request")
-    if not username or count < 1:
-        raise HTTPException(status_code=400, detail="Select a user and enter a valid count")
-    user = session.exec(select(User).where(User.username == username)).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid request")
 
-    unassigned = session.exec(
-        select(Lead).where(Lead.owner.is_(None)).order_by(Lead.id).limit(count)
-    ).all()
-    remaining_total = int(session.exec(select(func.count()).select_from(Lead).where(Lead.owner.is_(None))).one() or 0)
-    if len(unassigned) < count:
-        raise HTTPException(status_code=400, detail=f"Only {remaining_total} leads remaining in pool")
-    for lead in unassigned:
-        lead.owner = username
-        session.add(lead)
-    user.refresh_pending = True
-    session.add(user)
-    session.commit()
-    user_total = int(session.exec(select(func.count()).select_from(Lead).where(Lead.owner == username)).one() or 0)
+    raw_items = data.get("items")
+    if raw_items is None:
+        raw_items = [{"username": data.get("username"), "count": data.get("count")}]
+    if not isinstance(raw_items, list) or not raw_items:
+        raise HTTPException(status_code=400, detail="Add at least one user row (user + quantity)")
+
+    wanted: dict[str, int] = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="Invalid user row")
+        try:
+            uname = str(item.get("username") or "").strip()
+            cnt = int(item.get("count") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid user row")
+        if not uname or cnt < 1:
+            raise HTTPException(status_code=400, detail="Har row me user select karo aur valid quantity (1+) daalo")
+        wanted[uname] = wanted.get(uname, 0) + cnt
+
+    users = {u.username: u for u in session.exec(select(User).where(User.username.in_(list(wanted)))).all()}
+    missing = [u for u in wanted if u not in users]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"User not found: {', '.join(missing)}")
+
+    raw_batch = data.get("batch_id", "any")
+    batch = None
+    legacy_batch = False
+    conds = [Lead.owner.is_(None)]
+    batch_key = str(raw_batch).strip().lower() if raw_batch is not None else "any"
+    if batch_key in ("", "any", "all"):
+        source_label = "Any file (pool oldest first)"
+    elif batch_key in ("legacy", "0"):
+        legacy_batch = True
+        conds.append(Lead.batch_id.is_(None))
+        source_label = "Earlier uploads"
+    else:
+        try:
+            bid = int(batch_key)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid source file selected")
+        batch = session.get(UploadBatch, bid)
+        if not batch:
+            raise HTTPException(status_code=404, detail="Selected upload file not found")
+        conds.append(Lead.batch_id == bid)
+        source_label = batch.filename or f"Upload #{bid}"
+
+    total_requested = sum(wanted.values())
+    available = int(session.exec(select(func.count()).select_from(Lead).where(*conds)).one() or 0)
+    if total_requested > available:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{source_label}' me sirf {available} unassigned lead(s) available hain, requested {total_requested}.",
+        )
+
+    results = []
+    try:
+        for uname, cnt in wanted.items():
+            leads = session.exec(select(Lead).where(*conds).order_by(Lead.id).limit(cnt)).all()
+            if len(leads) < cnt:
+                raise HTTPException(status_code=400, detail=f"Not enough leads left in '{source_label}' for {uname}")
+            for lead in leads:
+                lead.owner = uname
+                lead.sent = False
+                lead.sent_at = None
+                session.add(lead)
+            user = users[uname]
+            user.refresh_pending = True
+            session.add(user)
+            session.flush()
+            user_total = int(session.exec(select(func.count()).select_from(Lead).where(Lead.owner == uname)).one() or 0)
+            results.append({"username": uname, "assigned": cnt, "user_total": user_total})
+        session.commit()
+    except HTTPException:
+        session.rollback()
+        raise
+
+    pool_remaining = int(session.exec(select(func.count()).select_from(Lead).where(Lead.owner.is_(None))).one() or 0)
+    batch_left = None
+    if batch is not None:
+        batch_left = int(session.exec(
+            select(func.count()).select_from(Lead).where(Lead.owner.is_(None), Lead.batch_id == batch.id)
+        ).one() or 0)
+    elif legacy_batch:
+        batch_left = int(session.exec(
+            select(func.count()).select_from(Lead).where(Lead.owner.is_(None), Lead.batch_id.is_(None))
+        ).one() or 0)
+    summary = ", ".join(f"{r['username']} +{r['assigned']}" for r in results)
+    message = f"Assigned {total_requested} lead(s) from '{source_label}' → {summary}. Pool remaining: {pool_remaining}."
+    if batch_left is not None:
+        message += f" File pool left: {batch_left}."
     return {
-        "message": f"Assigned {count} leads to {username}. Their total data: {user_total}. Pool remaining: {remaining_total - count}. Refresh popup queued.",
-        "assigned": count, "user_total": user_total, "pool_remaining": remaining_total - count,
+        "message": message,
+        "assigned": total_requested,
+        "results": results,
+        "user_total": results[0]["user_total"] if len(results) == 1 else None,
+        "pool_remaining": pool_remaining,
+        "batch_left": batch_left,
+    }
+
+
+# --- Admin: export / delete uploaded files and user data ---
+@app.get("/admin/export/batch/{batch_id}")
+def admin_export_batch(batch_id: int, request: Request, scope: str = "all", session: Session = Depends(get_session)):
+    if not verify_admin_cookie(request):
+        raise HTTPException(status_code=403)
+    scope = (scope or "all").lower()
+    if scope not in ("all", "left"):
+        raise HTTPException(status_code=400, detail="scope must be 'all' or 'left'")
+    batch = None
+    if batch_id != 0:
+        batch = session.get(UploadBatch, batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail="Upload batch not found")
+    stmt = select(*EXPORT_COLUMNS).where(_batch_condition(batch_id))
+    if scope == "left":
+        stmt = stmt.where(Lead.sent.is_(False))
+    rows = session.exec(stmt.order_by(Lead.id)).all()
+    batch_names = _batch_name_map(session)
+    base = (batch.filename if batch is not None else "earlier_uploads") or "batch"
+    stem = Path(base).stem or "batch"
+    fname = f"batch{batch_id}_{stem}_{scope}.csv"
+    return _export_response(rows, batch_names, fname, {"X-Export-Count": str(len(rows))})
+
+
+@app.get("/admin/export/users")
+def admin_export_users(request: Request, scope: str = "left", session: Session = Depends(get_session)):
+    if not verify_admin_cookie(request):
+        raise HTTPException(status_code=403)
+    names = [str(n).strip() for n in request.query_params.getlist("usernames") if str(n).strip()]
+    names = list(dict.fromkeys(names))
+    if not names:
+        raise HTTPException(status_code=400, detail="Select at least one user")
+    scope = (scope or "left").lower()
+    if scope not in ("all", "left"):
+        raise HTTPException(status_code=400, detail="scope must be 'all' or 'left'")
+    stmt = select(*EXPORT_COLUMNS).where(Lead.owner.in_(names))
+    if scope == "left":
+        stmt = stmt.where(Lead.sent.is_(False))
+    rows = session.exec(stmt.order_by(Lead.owner, Lead.id)).all()
+    batch_names = _batch_name_map(session)
+    ts = utcnow().strftime("%Y%m%d_%H%M%S")
+    fname = f"user_data_{len(names)}_users_{scope}_{ts}.csv"
+    return _export_response(rows, batch_names, fname, {"X-Export-Count": str(len(rows))})
+
+
+@app.post("/admin/batches/delete/{batch_id}")
+async def admin_delete_batch(batch_id: int, request: Request, session: Session = Depends(get_session)):
+    if not verify_admin_cookie(request):
+        raise HTTPException(status_code=403)
+    scope = "all"
+    try:
+        data = await request.json()
+        if isinstance(data, dict):
+            scope = str(data.get("scope") or "all").lower()
+    except Exception:
+        pass
+    if scope not in ("all", "left"):
+        raise HTTPException(status_code=400, detail="scope must be 'all' or 'left'")
+    batch = None
+    if batch_id != 0:
+        batch = session.get(UploadBatch, batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail="Upload batch not found")
+    label = (batch.filename if batch is not None else "Earlier uploads") or f"Batch #{batch_id}"
+    conds = [_batch_condition(batch_id)]
+    if scope == "left":
+        conds.append(Lead.sent.is_(False))
+    delete_count = int(session.exec(select(func.count()).select_from(Lead).where(*conds)).one() or 0)
+    owners = session.exec(select(Lead.owner).where(*conds, Lead.owner.is_not(None)).distinct()).all()
+    if delete_count:
+        session.execute(sa_delete(Lead).where(*conds))
+    _notify_refresh(session, owners)
+    if batch is not None:
+        remaining = int(session.exec(select(func.count()).select_from(Lead).where(_batch_condition(batch_id))).one() or 0)
+        if remaining == 0:
+            session.delete(batch)
+    else:
+        remaining = int(session.exec(select(func.count()).select_from(Lead).where(_batch_condition(0))).one() or 0)
+    session.commit()
+    what = "leftover (unsent) lead(s)" if scope == "left" else "lead(s) (whole file)"
+    return {
+        "message": f"Deleted {delete_count} {what} from '{label}'. Remaining in this file: {remaining}.",
+        "deleted": delete_count, "remaining": remaining,
+    }
+
+
+@app.post("/admin/users/delete_data")
+async def admin_delete_user_data(request: Request, session: Session = Depends(get_session)):
+    """Delete leads assigned to the selected users (not the user accounts)."""
+    if not verify_admin_cookie(request):
+        raise HTTPException(status_code=403)
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid request")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid request")
+    raw = data.get("usernames")
+    if raw is None and data.get("username"):
+        raw = [data.get("username")]
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="usernames must be a list")
+    names = list(dict.fromkeys(str(n).strip() for n in raw if str(n or "").strip()))
+    if not names:
+        raise HTTPException(status_code=400, detail="Select at least one user")
+    scope = str(data.get("scope") or "left").lower()
+    if scope not in ("all", "left"):
+        raise HTTPException(status_code=400, detail="scope must be 'all' or 'left'")
+
+    existing = {u.username for u in session.exec(select(User).where(User.username.in_(names))).all()}
+    if not existing:
+        raise HTTPException(status_code=404, detail="Selected users not found")
+    conds = [Lead.owner.in_(names)]
+    if scope == "left":
+        conds.append(Lead.sent.is_(False))
+    delete_count = int(session.exec(select(func.count()).select_from(Lead).where(*conds)).one() or 0)
+    if delete_count:
+        session.execute(sa_delete(Lead).where(*conds))
+    session.flush()
+    _prune_empty_batches(session)
+    _notify_refresh(session, existing)
+    session.commit()
+    shown = ", ".join(sorted(existing)[:6]) + ("..." if len(existing) > 6 else "")
+    kind = "remaining (unsent) lead(s)" if scope == "left" else "lead(s) (sent + unsent)"
+    return {
+        "message": f"Deleted {delete_count} {kind} from {len(existing)} selected user(s): {shown}. User accounts are still active.",
+        "deleted": delete_count, "users": sorted(existing),
     }
 
 
